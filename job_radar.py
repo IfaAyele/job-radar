@@ -1,5 +1,5 @@
 import sqlite3, time, json, re, html, os, sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import requests, feedparser
 from plyer import notification
@@ -241,6 +241,7 @@ def setup_db():
     con.execute("""CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, title TEXT, company TEXT, url TEXT, source TEXT,
         posted TEXT, snip TEXT, req TEXT, salary TEXT, country TEXT, found_at TEXT)""")
+    con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
     return con
 
 
@@ -482,9 +483,14 @@ def write_dashboard(con):
 
 # ---- Phone alerts via ntfy ----
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC") or "PASTE-YOUR-TOPIC-HERE"
+# Second, separate GitHub token (Actions only, this repo only) for the Refresh button.
+# Lives in the repo secret REFRESH_TOKEN, never in the code.
+REFRESH_TOKEN = os.environ.get("REFRESH_TOKEN", "")
 LANG_NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia"]
 MAX_SINGLE_PUSHES = 5    # max separate phone alerts per check
 SINGLE_PUSH_MIN = 70     # lower = more pings, higher = fewer
+DIGEST_MAX = 8           # jobs listed in one Refresh digest
+HEARTBEAT_HOUR = 8       # daily "I'm alive" ping, Ethiopia time (UTC+3)
 
 
 def age_hours(iso):
@@ -507,17 +513,37 @@ def job_score(job, blob):
     return s
 
 
-def phone_push(title, message, click="", urgent=False):
+def refresh_actions():
+    """ntfy 'Refresh now' button: tapping it starts a digest run on GitHub."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not (REFRESH_TOKEN and repo):
+        return []
+    return [{
+        "action": "http", "label": "Refresh now",
+        "url": f"https://api.github.com/repos/{repo}/actions/workflows/job-radar.yml/dispatches",
+        "method": "POST",
+        "headers": {"Authorization": f"Bearer {REFRESH_TOKEN}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json"},
+        "body": json.dumps({"ref": "main", "inputs": {"mode": "digest"}}),
+        "clear": False,
+    }]
+
+
+def phone_push(title, message, click="", urgent=False, limit=1000):
     if "PASTE-YOUR-TOPIC" in NTFY_TOPIC:
         print("[info] phone alerts are off: set NTFY_TOPIC in the phone alerts section")
         return
     body = {
-        "topic": NTFY_TOPIC, "title": title[:200], "message": message[:1000],
+        "topic": NTFY_TOPIC, "title": title[:200], "message": message[:limit],
         "priority": 4 if urgent else 3,
         "tags": ["rotating_light"] if urgent else ["briefcase"],
     }
     if click.startswith("http"):
         body["click"] = click
+    actions = refresh_actions()
+    if actions:
+        body["actions"] = actions
     try:
         r = requests.post("https://ntfy.sh", json=body, timeout=15)
         if not r.ok:
@@ -535,7 +561,8 @@ def notify_all(hits):
     # Phones show the newest alert on top, so send worst first and best last.
     if extra:
         phone_push(f"{len(extra)} more match(es), best first",
-                   "\n".join(f"{j.get('_score', 0)} · {j['title']}" for j in extra[:6]))
+                   "\n".join(f"{j.get('_score', 0)} · {j['title']}\n{j.get('url', '')}" for j in extra[:6]),
+                   click=extra[0].get("url", ""))
         time.sleep(1.2)
     for j in reversed(singles):
         lang = j.get("_lang")
@@ -554,46 +581,92 @@ def notify_all(hits):
             print(f"[warn] notification failed: {e}")
 
 
-def run_once():
+def send_digest(matches):
+    """One notification listing everything open right now that matches, best first."""
+    matches = sorted(matches, key=lambda j: j.get("_score", 0), reverse=True)
+    if not matches:
+        phone_push("📭 Nothing open right now",
+                   "No current posting matches your keywords. The radar is alive, the market is just quiet.")
+        return
+    top = matches[:DIGEST_MAX]
+    parts = [f"{j.get('_score', 0)} · {j['title']} · {j.get('company') or j['source']}\n{j.get('url', '')}"
+             for j in top]
+    if len(matches) > len(top):
+        parts.append(f"+{len(matches) - len(top)} more, see the dashboard")
+    phone_push(f"📋 {len(matches)} open match(es), best first",
+               "\n\n".join(parts), click=top[0].get("url", ""), limit=3500)
+
+
+def maybe_heartbeat(con, total_jobs, failed):
+    """Once a day (after HEARTBEAT_HOUR, Ethiopia time) say the radar is alive."""
+    now = datetime.now(timezone.utc) + timedelta(hours=3)
+    if now.hour < HEARTBEAT_HOUR:
+        return
+    today = now.strftime("%Y-%m-%d")
+    row = con.execute("SELECT v FROM meta WHERE k='heartbeat'").fetchone()
+    if row and row[0] == today:
+        return
+    con.execute("INSERT OR REPLACE INTO meta (k,v) VALUES ('heartbeat',?)", (today,))
+    con.commit()
+    msg = f"Checked {total_jobs} jobs right now."
+    if failed:
+        msg += f" Flaky sources: {', '.join(failed)}."
+    msg += " Tap Refresh now for the list of open matches."
+    phone_push("💚 Radar alive", msg)
+
+
+def run_once(digest=False):
     con = setup_db()
     first_run = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
-    new_hits = []
+    new_hits, all_hits, failed, total = [], [], [], 0
     for name, jobs, err in fetch_all():
         if err:
             print(f"[warn] {name} failed: {err}")
+            failed.append(name)
             continue
+        total += len(jobs)
         for job in jobs:
-            if con.execute("SELECT 1 FROM jobs WHERE id=?", (job["id"],)).fetchone():
+            exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if exists and not digest:
                 continue
             lines = to_lines(job["text"])
             full = " ".join(lines)
             snip = full[:3000]
-            req = extract_req(lines)
-            salary = job.get("salary") or find_salary(full)
-            country = job.get("country") or find_country(full)
-            con.execute(
-                "INSERT INTO jobs (id,title,company,url,source,posted,snip,req,salary,country,found_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
-                (job["id"], job["title"], job["company"], job["url"], job["source"],
-                 job["posted"], snip, json.dumps(req), salary, country))
+            if not exists:
+                req = extract_req(lines)
+                salary = job.get("salary") or find_salary(full)
+                country = job.get("country") or find_country(full)
+                con.execute(
+                    "INSERT INTO jobs (id,title,company,url,source,posted,snip,req,salary,country,found_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+                    (job["id"], job["title"], job["company"], job["url"], job["source"],
+                     job["posted"], snip, json.dumps(req), salary, country))
             blob = (job["title"] + " " + snip).lower()
             if any(k in blob for k in NOTIFY_KW):
                 job["_lang"] = any(k in blob for k in LANG_NOTIFY_KW)
                 job["_score"] = job_score(job, blob)
-                new_hits.append(job)
+                all_hits.append(job)
+                if not exists:
+                    new_hits.append(job)
     con.execute(f"DELETE FROM jobs WHERE found_at < datetime('now','-{KEEP_DAYS} day')")
     con.commit()
     write_dashboard(con)
+    if not digest:
+        maybe_heartbeat(con, total, failed)
     con.close()
 
-    print(f"{time.strftime('%H:%M')} checked, {len(new_hits)} new notify-worthy")
-    if new_hits and not first_run:
+    print(f"{time.strftime('%H:%M')} checked, {len(new_hits)} new notify-worthy"
+          + (f", digest of {len(all_hits)} open match(es)" if digest else ""))
+    if digest:
+        send_digest(all_hits)
+    elif new_hits and not first_run:
         notify_all(new_hits)
 
 
 if __name__ == "__main__":
-    if "--once" in sys.argv:
-        run_once()
+    digest = "--digest" in sys.argv or os.environ.get("MODE") == "digest"
+    if "--once" in sys.argv or digest:
+        run_once(digest=digest)
     else:
         while True:
             run_once()
