@@ -1,0 +1,586 @@
+import sqlite3, time, json, re, html
+from datetime import datetime, timezone
+import requests, feedparser
+from plyer import notification
+
+# These only drive the DESKTOP NOTIFICATION. The web page has its own keyword menu.
+NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia", "ai trainer", "ai training",
+             "annotator", "annotation", "transcription", "data labeling"]
+CHECK_EVERY_MIN = 10
+KEEP_DAYS = 14
+HEADERS = {"User-Agent": "personal-job-alert/0.4"}
+DB = "jobradar4.db"
+TAG = re.compile(r"<[^>]+>")
+
+REQ_HEAD = re.compile(
+    r"^(minimum |basic |key |preferred )?(requirements?|qualifications?|what you'?ll need|"
+    r"what you need|what we'?re looking for|who you are|you have|you will have|you'?ll have|"
+    r"about you|must[- ]haves?|skills( & experience| and experience)?|experience)\b", re.I)
+STOP_HEAD = re.compile(
+    r"^(responsibilit|what you'?ll do|what you will do|your role|the role|duties|benefits|perks|"
+    r"what we offer|why join|about (us|the (company|team|role))|compensation|salary|"
+    r"how to apply|our (mission|values)|nice to have|bonus)", re.I)
+REQ_HINT = re.compile(
+    r"\b(\d+\+?\s*years?|years of experience|experience (with|in)|proficien|fluen|native|"
+    r"degree|bachelor|must have|must be|required|ability to|knowledge of)\b", re.I)
+MONEY = re.compile(
+    r"(?:US\$|\$|€|£)\s?\d[\d,\.]*\s?[kK]?"
+    r"(?:\s?(?:-|–|—|to)\s?(?:US\$|\$|€|£)?\s?\d[\d,\.]*\s?[kK]?)?"
+    r"(?:\s?(?:/|per|an?)\s?(?:hr|hour|h|yr|year|annum|month|mo)\b)?", re.I)
+LOC = re.compile(
+    r"((?:must|should)\s+(?:be|reside|live|work)[^.\n]{0,90}"
+    r"|(?:located|based|residing|resident)\s+in[^.\n]{0,70}"
+    r"|(?:open|available)\s+(?:only\s+)?to[^.\n]{0,70}"
+    r"|\b(?:US|USA|U\.S\.|UK|EU|Canada)[- ]only\b"
+    r"|work authorization[^.\n]{0,60}|eligible to work[^.\n]{0,60})", re.I)
+
+
+def to_lines(raw):
+    t = html.unescape(raw or "")
+    t = re.sub(r"(?i)<\s*li[^>]*>", "\n• ", t)
+    t = re.sub(r"(?i)</\s*(p|div|ul|ol|h[1-6]|tr)\s*>|<\s*br\s*/?>", "\n", t)
+    t = html.unescape(TAG.sub(" ", t))
+    lines = [" ".join(l.split()) for l in t.split("\n")]
+    return [l for l in lines if l]
+
+
+def extract_req(lines):
+    out, on = [], False
+    for l in lines:
+        short = len(l) <= 60 and not l.startswith("•")
+        if short and REQ_HEAD.match(l) and (l.endswith(":") or len(l) <= 40):
+            on = True
+            continue
+        if on:
+            if short and (l.endswith(":") or STOP_HEAD.match(l)):
+                on = False
+                if out:
+                    break
+                continue
+            item = l.lstrip("• ").strip()
+            if len(item) >= 8:
+                out.append(item[:220])
+            if len(out) >= 12:
+                break
+    if not out:
+        for l in lines:
+            if len(l) > 15 and REQ_HINT.search(l):
+                for s in re.split(r"(?<=[.!?])\s+", l):
+                    if len(s) > 15 and REQ_HINT.search(s):
+                        out.append(s.lstrip("• ")[:220])
+                    if len(out) >= 6:
+                        return out
+    return out
+
+
+def find_salary(text):
+    for m in MONEY.finditer(text):
+        g = m.group(0).strip()
+        win = text[max(0, m.start() - 60): m.end() + 40].lower()
+        if re.search(r"salary|pay|compensation|rate|hourly|annual|per hour|per year|/hr|/yr|range", win) \
+                or re.search(r"[kK]\b|/|per|hour|year", g):
+            return g
+    return ""
+
+
+def find_country(text):
+    m = LOC.search(text)
+    return " ".join(m.group(0).split())[:100] if m else ""
+
+
+def to_iso(value):
+    try:
+        if isinstance(value, time.struct_time):
+            return datetime(*value[:6], tzinfo=timezone.utc).isoformat()
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return ""
+
+
+def fetch_remoteok():
+    r = requests.get("https://remoteok.com/api", headers=HEADERS, timeout=20)
+    r.raise_for_status()
+    jobs = []
+    for j in r.json():
+        if not isinstance(j, dict) or "position" not in j:
+            continue
+        lo, hi = j.get("salary_min") or 0, j.get("salary_max") or 0
+        salary = ""
+        if lo and hi:
+            salary = f"${lo:,} – ${hi:,} / yr"
+        elif lo or hi:
+            salary = f"${(lo or hi):,} / yr"
+        jobs.append({
+            "id": f"rok:{j.get('id')}", "title": j["position"],
+            "company": j.get("company", ""),
+            "text": " ".join(j.get("tags") or []) + "\n" + (j.get("description") or ""),
+            "url": j.get("url", ""), "source": "RemoteOK",
+            "posted": to_iso(j.get("date")),
+            "salary": salary, "country": j.get("location") or "",
+        })
+    return jobs
+
+
+def fetch_wwr():
+    feed = feedparser.parse("https://weworkremotely.com/remote-jobs.rss")
+    return [{
+        "id": f"wwr:{e.get('id', e.get('link'))}", "title": e.get("title", ""),
+        "company": "", "text": e.get("summary", ""), "url": e.get("link", ""),
+        "source": "WeWorkRemotely", "posted": to_iso(e.get("published_parsed")),
+        "salary": "", "country": e.get("region", "") or "",
+    } for e in feed.entries]
+
+
+def fetch_remotive():
+    r = requests.get("https://remotive.com/api/remote-jobs", headers=HEADERS, timeout=20)
+    r.raise_for_status()
+    return [{
+        "id": f"rem:{j['id']}", "title": j.get("title", ""),
+        "company": j.get("company_name", ""), "text": j.get("description", ""),
+        "url": j.get("url", ""), "source": "Remotive",
+        "posted": to_iso(j.get("publication_date")),
+        "salary": j.get("salary") or "",
+        "country": j.get("candidate_required_location") or "",
+    } for j in r.json().get("jobs", [])]
+
+
+# ---- Company career boards. Add more slugs here any time. ----
+LEVER_SITES = ["appen", "weloglobal"]     # from jobs.lever.co/<slug>
+GREENHOUSE_BOARDS = ["agency"]            # from job-boards.greenhouse.io/<slug>
+
+
+def ms_to_iso(ms):
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).isoformat()
+    except Exception:
+        return ""
+
+
+def get_with_retry(url, tries=2, timeout=45):
+    last = None
+    for i in range(tries):
+        try:
+            return requests.get(url, headers=HEADERS, timeout=timeout)
+        except requests.exceptions.RequestException as e:
+            last = e
+            time.sleep(3)
+    raise last
+
+
+def fetch_lever(site):
+    data = None
+    for host in ("api.lever.co", "api.eu.lever.co"):
+        r = get_with_retry(f"https://{host}/v0/postings/{site}?mode=json")
+        if r.ok:
+            data = r.json()
+            break
+    if data is None:
+        raise RuntimeError("board not found, check the slug")
+    jobs = []
+    for j in data:
+        cats = j.get("categories") or {}
+        text = j.get("description") or ""
+        for l in j.get("lists") or []:
+            text += f"\n<p>{(l.get('text') or '').rstrip(':')}:</p>\n{l.get('content') or ''}"
+        text += "\n" + (j.get("additional") or "")
+        salary = ""
+        try:
+            sr = j.get("salaryRange") or {}
+            if sr.get("min") and sr.get("max"):
+                salary = f"{sr.get('currency', '')} {sr['min']:,} – {sr['max']:,}".strip()
+        except Exception:
+            pass
+        locs = cats.get("allLocations") or [cats.get("location")]
+        country = ", ".join(x for x in locs if x) or j.get("country") or ""
+        jobs.append({
+            "id": f"lev:{site}:{j.get('id')}", "title": j.get("text", ""),
+            "company": site, "text": text, "url": j.get("hostedUrl", ""),
+            "source": f"Lever/{site}", "posted": ms_to_iso(j.get("createdAt")),
+            "salary": salary, "country": country,
+        })
+    return jobs
+
+
+def fetch_greenhouse(board):
+    r = get_with_retry(
+        f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true")
+    r.raise_for_status()
+    return [{
+        "id": f"gh:{board}:{j.get('id')}", "title": j.get("title", ""),
+        "company": j.get("company_name") or board, "text": j.get("content", ""),
+        "url": j.get("absolute_url", ""), "source": f"Greenhouse/{board}",
+        "posted": to_iso(j.get("first_published") or j.get("updated_at")),
+        "salary": "", "country": (j.get("location") or {}).get("name", ""),
+    } for j in r.json().get("jobs", [])]
+
+
+SOURCES = (
+    [("RemoteOK", fetch_remoteok), ("WeWorkRemotely", fetch_wwr), ("Remotive", fetch_remotive)]
+    + [(f"Lever/{s}", lambda s=s: fetch_lever(s)) for s in LEVER_SITES]
+    + [(f"Greenhouse/{b}", lambda b=b: fetch_greenhouse(b)) for b in GREENHOUSE_BOARDS]
+)
+
+
+def setup_db():
+    con = sqlite3.connect(DB)
+    con.execute("""CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY, title TEXT, company TEXT, url TEXT, source TEXT,
+        posted TEXT, snip TEXT, req TEXT, salary TEXT, country TEXT, found_at TEXT)""")
+    return con
+
+
+PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="600">
+<title>Job Radar</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--card2:#222733;--text:#e8eaf0;--mut:#8b91a0;--acc:#6ee7b7;--hot:#fb7185;--line:#2b303b}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;font-size:14px;display:flex;flex-direction:column;padding:12px;gap:10px;overflow:hidden}
+.top{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.top h1{margin:0 8px 0 0;font-size:18px}
+input,select,button,.btn{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font:inherit;text-decoration:none;cursor:pointer}
+input[type=text]{cursor:text}
+#q{width:170px}
+label{color:var(--mut);display:flex;align-items:center;gap:4px;cursor:pointer}
+.sp{flex:1}
+.rel{position:relative}
+#kwp{display:none;position:absolute;right:0;top:36px;width:340px;background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:9;max-height:70vh;overflow:auto}
+#kwp h4{margin:8px 0 6px;font-size:13px;color:var(--acc)}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#252a35;color:var(--acc);border-radius:999px;padding:2px 8px;font-size:12px;margin:0 4px 4px 0}
+.chip button{border:0;background:none;color:var(--mut);padding:0 2px;cursor:pointer}
+.stats{color:var(--mut);font-size:12px}
+.hotbar{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.hc{background:var(--card);border-left:4px solid var(--hot);border-radius:10px;padding:8px 10px;cursor:pointer;min-height:56px}
+.hc b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px}
+.hc small,.row small{color:var(--mut)}
+.grid{flex:1;display:grid;grid-template-columns:1.2fr 1fr;gap:10px;min-height:0}
+.pane{background:var(--card);border-radius:12px;padding:10px;min-height:0;overflow:auto}
+.listpane{display:flex;flex-direction:column}
+.rows{flex:1;overflow:auto}
+.row{display:flex;gap:10px;align-items:center;padding:7px 8px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.row:hover{background:var(--card2)}
+.row.sel{border-color:var(--acc);background:var(--card2)}
+.row.done{opacity:.45}
+.row .mid{flex:1;min-width:0}
+.row b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row p{margin:3px 0 0;color:var(--mut);font-size:12px}
+.sc{background:#252a35;border-radius:6px;padding:2px 6px;font-size:12px;color:var(--acc);min-width:30px;text-align:center}
+.ic{color:#fbbf24;min-width:28px;text-align:right}
+.pager{display:flex;gap:8px;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid var(--line)}
+#detail h3{margin:0 0 6px}
+.meta{color:var(--mut);margin-bottom:8px}
+.btns{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap}
+.sec{background:var(--card2);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.sec h4{margin:0 0 6px;font-size:13px;color:var(--acc)}
+.sec ul{margin:0;padding-left:18px;line-height:1.5}
+.sec li{margin-bottom:4px}
+.mut{color:var(--mut)}
+.empty{color:var(--mut);padding:10px}
+@media(max-width:780px){body{overflow:auto;height:auto}.grid{grid-template-columns:1fr}.hotbar{grid-template-columns:1fr 1fr}.pane{max-height:60vh}}
+</style></head><body>
+
+<div class="top">
+  <h1>📡 Job Radar</h1>
+  <input type="text" id="q" placeholder="Search title / company">
+  <select id="sort"><option value="best">Best match</option><option value="new">Newest</option></select>
+  <select id="src"></select>
+  <select id="age"><option value="any">Any age</option><option value="3">Last 3h</option><option value="24">Last 24h</option><option value="168">Last 7d</option></select>
+  <select id="view"><option value="all">All jobs</option><option value="saved">Saved only</option><option value="open">Hide applied</option></select>
+  <select id="per"><option>10</option><option>15</option><option>25</option></select>
+  <label><input type="checkbox" id="only"> only matches</label>
+  <label><input type="checkbox" id="detailed"> detailed</label>
+  <span class="sp"></span>
+  <div class="rel"><button id="kwbtn">🔑 Keywords ▾</button><div id="kwp"></div></div>
+</div>
+<div class="stats" id="stats"></div>
+<div class="hotbar" id="hot"></div>
+<div class="grid">
+  <div class="pane listpane"><div class="rows" id="rows"></div>
+    <div class="pager"><button id="prev">← Prev</button><span id="pg"></span><button id="next">Next →</button></div></div>
+  <div class="pane" id="detail"></div>
+</div>
+
+<script>
+const JOBS = __DATA__;
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+const DEF_KW = {
+  lang: ["amharic", "oromo", "afaan", "ethiopia", "ethiopian"],
+  role: ["ai trainer", "ai training", "annotator", "annotation", "transcription", "rater", "data labeling", "language specialist", "evaluator"]
+};
+let kw = load('kw', JSON.parse(JSON.stringify(DEF_KW)));
+let st = load('state', {});
+let ui = Object.assign({sort: 'best', src: 'all', age: 'any', view: 'all', per: '10', only: true, detailed: false}, load('ui', {}));
+let page = 0, selected = null;
+
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const safeUrl = u => /^https?:\/\//.test(u) ? u : '#';
+const ageH = j => j.posted ? (Date.now() - new Date(j.posted).getTime()) / 36e5 : null;
+const fmtAge = h => h === null ? 'date unknown' : h < 1 ? Math.max(1, Math.round(h * 60)) + 'm ago' : h < 48 ? Math.round(h) + 'h ago' : Math.round(h / 24) + 'd ago';
+const ethFlag = c => {
+  if (!c) return '❔';
+  if (/worldwide|anywhere|global|africa|ethiopia/i.test(c)) return '✅';
+  if (/\b(us|usa|u\.s\.|united states|canada|uk|united kingdom|europe|eu|germany|australia)\b/i.test(c)) return '⚠️';
+  return '❔';
+};
+
+function analyze() {
+  const mk = list => list.map(k => ({k: k, re: new RegExp('\\b' + escRe(k), 'i')}));
+  const L = mk(kw.lang), R = mk(kw.role);
+  JOBS.forEach(j => {
+    const b = j.title + ' ' + j.company + ' ' + j.snip;
+    const l = L.filter(x => x.re.test(b)).map(x => x.k);
+    const r = R.filter(x => x.re.test(b)).map(x => x.k);
+    j._m = l.concat(r); j._lang = l.length > 0;
+    j.base = (l.length ? 50 : 0) + (r.length ? 25 : 0);
+  });
+}
+const score = j => { const h = ageH(j); return j.base + (h === null ? 0 : h < 1 ? 30 : h < 6 ? 20 : h < 24 ? 10 : 0); };
+const isHot = j => { const h = ageH(j); return j._m.length > 0 && ((j._lang && (h === null || h < 48)) || (h !== null && h < 3)); };
+
+function visible() {
+  const q = $('q').value.toLowerCase();
+  const list = JOBS.filter(j => {
+    if (ui.only && !j._m.length) return false;
+    if (ui.src !== 'all' && j.source !== ui.src) return false;
+    if (ui.age !== 'any') { const h = ageH(j); if (h === null || h > Number(ui.age)) return false; }
+    const s = st[j.id] || {};
+    if (ui.view === 'saved' && !s.saved) return false;
+    if (ui.view === 'open' && s.applied) return false;
+    if (q && !(j.title + ' ' + j.company).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  list.sort(ui.sort === 'new'
+    ? (a, b) => (b.posted || '').localeCompare(a.posted || '')
+    : (a, b) => score(b) - score(a));
+  return list;
+}
+
+const row = j => {
+  const s = st[j.id] || {};
+  return `<div class="row ${s.applied ? 'done' : ''} ${selected === j.id ? 'sel' : ''}" data-open="${esc(j.id)}">
+    <span class="sc">${score(j)}</span>
+    <div class="mid"><b>${esc(j.title)}</b><small>${esc(j.company)} · ${esc(j.source)} · ${fmtAge(ageH(j))}</small>
+    ${ui.detailed ? '<p>💰 ' + esc(j.salary || '—') + ' · 🌍 ' + esc(j.country || '—') + '</p>' : ''}</div>
+    <span class="ic">${s.saved ? '★' : ''}${s.applied ? '✓' : ''}</span></div>`;
+};
+
+function renderDetail() {
+  const j = JOBS.find(x => x.id === selected);
+  if (!j) { $('detail').innerHTML = '<div class="empty">Nothing to show. Try loosening the filters.</div>'; return; }
+  const s = st[j.id] || {};
+  const reqs = j.req || [];
+  $('detail').innerHTML = `<h3>${esc(j.title)}</h3>
+    <div class="meta">${esc(j.company)} · ${esc(j.source)} · ${fmtAge(ageH(j))} · score ${score(j)}</div>
+    <div>${j._m.map(t => '<span class="chip">' + esc(t) + '</span>').join('')}</div>
+    <div class="btns">
+      <a class="btn" href="${esc(safeUrl(j.url))}" target="_blank" rel="noopener">Open job ↗</a>
+      <button data-id="${esc(j.id)}" data-k="saved">${s.saved ? '★ Saved' : '☆ Save'}</button>
+      <button data-id="${esc(j.id)}" data-k="applied">${s.applied ? '✓ Applied' : 'Mark applied'}</button>
+    </div>
+    <div class="sec"><h4>💰 Salary</h4>${j.salary ? esc(j.salary) : '<span class="mut">Not listed</span>'}</div>
+    <div class="sec"><h4>🌍 Country / location</h4><span title="Rough guess: ✅ worldwide, ⚠️ names a specific country, ❔ unclear">${ethFlag(j.country)}</span> ${j.country ? esc(j.country) : '<span class="mut">Not stated</span>'}</div>
+    <div class="sec"><h4>📋 Requirements</h4>${reqs.length
+      ? '<ul>' + reqs.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>'
+      : '<span class="mut">Not clearly listed. Open the job to check.</span>'}</div>`;
+}
+
+function render() {
+  const list = visible();
+  const hot = list.filter(isHot);
+  const per = Number(ui.per), pages = Math.max(1, Math.ceil(list.length / per));
+  if (page >= pages) page = pages - 1;
+  if (!list.some(j => j.id === selected)) selected = list.length ? list[0].id : null;
+  const slice = list.slice(page * per, page * per + per);
+  $('stats').textContent = list.length + ' shown · ' + JOBS.length + ' loaded · ' + hot.length + ' urgent';
+  $('hot').innerHTML = hot.slice(0, 4).map(j => `<div class="hc" data-open="${esc(j.id)}"><b>🔥 ${esc(j.title)}</b><small>${esc(j.company)} · ${fmtAge(ageH(j))}</small></div>`).join('')
+    || '<div class="empty" style="grid-column:1/-1">Nothing urgent right now.</div>';
+  $('rows').innerHTML = slice.map(row).join('') || '<div class="empty">No jobs match these filters.</div>';
+  $('pg').textContent = 'Page ' + (page + 1) + ' / ' + pages;
+  $('prev').disabled = page === 0; $('next').disabled = page >= pages - 1;
+  renderDetail();
+}
+
+function renderKw() {
+  const grp = (g, title) => `<h4>${title}</h4><div>` +
+    kw[g].map(w => `<span class="chip">${esc(w)}<button data-rm="${esc(w)}" data-g="${g}">×</button></span>`).join('') +
+    `</div><input type="text" data-add="${g}" placeholder="add keyword + Enter" style="width:100%;margin-top:4px">`;
+  $('kwp').innerHTML = grp('lang', 'Language keywords (urgent + big boost)') + grp('role', 'Role keywords') +
+    '<div class="btns"><button id="kwreset">Reset to defaults</button></div>' +
+    '<div class="stats">Matches the start of words, so "annotat" catches annotator and annotation.</div>';
+}
+
+function setKw() { save('kw', kw); analyze(); page = 0; renderKw(); render(); }
+
+document.addEventListener('click', e => {
+  const o = e.target.closest('[data-open]');
+  if (o) { selected = o.dataset.open; render(); return; }
+  const b = e.target.closest('button[data-k]');
+  if (b) { const s = st[b.dataset.id] = st[b.dataset.id] || {}; s[b.dataset.k] = !s[b.dataset.k]; save('state', st); render(); return; }
+  const rm = e.target.closest('button[data-rm]');
+  if (rm) { kw[rm.dataset.g] = kw[rm.dataset.g].filter(w => w !== rm.dataset.rm); setKw(); return; }
+  if (e.target.id === 'kwreset') { kw = JSON.parse(JSON.stringify(DEF_KW)); setKw(); return; }
+  if (e.target.id === 'kwbtn') { const p = $('kwp'); p.style.display = p.style.display === 'block' ? 'none' : 'block'; return; }
+  if (!e.target.closest('#kwp')) $('kwp').style.display = 'none';
+});
+document.addEventListener('keydown', e => {
+  const a = e.target.dataset && e.target.dataset.add;
+  if (a && e.key === 'Enter') {
+    const w = e.target.value.trim().toLowerCase();
+    if (w && !kw[a].includes(w)) { kw[a].push(w); setKw(); }
+  }
+});
+$('prev').onclick = () => { page--; render(); };
+$('next').onclick = () => { page++; render(); };
+$('q').addEventListener('input', () => { page = 0; render(); });
+
+$('src').innerHTML = '<option value="all">All sources</option>' +
+  [...new Set(JOBS.map(j => j.source))].map(s => `<option>${esc(s)}</option>`).join('');
+['sort', 'src', 'age', 'view', 'per'].forEach(id => {
+  $(id).value = ui[id];
+  $(id).addEventListener('change', () => { ui[id] = $(id).value; save('ui', ui); page = 0; render(); });
+});
+['only', 'detailed'].forEach(id => {
+  $(id).checked = ui[id];
+  $(id).addEventListener('change', () => { ui[id] = $(id).checked; save('ui', ui); page = 0; render(); });
+});
+analyze(); renderKw(); render();
+</script></body></html>"""
+
+
+def write_dashboard(con):
+    rows = con.execute(
+        "SELECT id,title,company,url,source,posted,snip,req,salary,country FROM jobs "
+        "ORDER BY found_at DESC LIMIT 800").fetchall()
+    data = [{"id": r[0], "title": r[1], "company": r[2], "url": r[3], "source": r[4],
+             "posted": r[5], "snip": r[6], "req": json.loads(r[7] or "[]"),
+             "salary": r[8] or "", "country": r[9] or ""} for r in rows]
+    payload = json.dumps(data).replace("</", "<\\/")
+    with open("jobs.html", "w", encoding="utf-8") as f:
+        f.write(PAGE.replace("__DATA__", payload))
+
+
+# ---- Phone alerts via ntfy ----
+NTFY_TOPIC = "jobradar-MLf0bKIXMw1SGQ"
+LANG_NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia"]
+MAX_SINGLE_PUSHES = 5    # max separate phone alerts per check
+SINGLE_PUSH_MIN = 70     # lower = more pings, higher = fewer
+
+
+def age_hours(iso):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 3600
+    except Exception:
+        return None
+
+
+def job_score(job, blob):
+    title = job["title"].lower()
+    lang = any(k in blob for k in LANG_NOTIFY_KW)
+    role = any(k in blob for k in NOTIFY_KW if k not in LANG_NOTIFY_KW)
+    s = (50 if lang else 0) + (25 if role else 0)
+    if any(k in title for k in NOTIFY_KW):
+        s += 20
+    h = age_hours(job.get("posted", ""))
+    if h is not None:
+        s += 30 if h < 1 else 20 if h < 6 else 10 if h < 24 else 0
+    return s
+
+
+def phone_push(title, message, click="", urgent=False):
+    if "PASTE-YOUR-TOPIC" in NTFY_TOPIC:
+        print("[info] phone alerts are off: set NTFY_TOPIC in the phone alerts section")
+        return
+    body = {
+        "topic": NTFY_TOPIC, "title": title[:200], "message": message[:1000],
+        "priority": 4 if urgent else 3,
+        "tags": ["rotating_light"] if urgent else ["briefcase"],
+    }
+    if click.startswith("http"):
+        body["click"] = click
+    try:
+        r = requests.post("https://ntfy.sh", json=body, timeout=15)
+        if not r.ok:
+            print(f"[warn] phone push failed: {r.status_code} {r.text[:100]}")
+    except Exception as e:
+        print(f"[warn] phone push failed: {e}")
+
+
+def notify_all(hits):
+    hits = sorted(hits, key=lambda j: j.get("_score", 0), reverse=True)
+    singles = [j for j in hits if j.get("_score", 0) >= SINGLE_PUSH_MIN][:MAX_SINGLE_PUSHES]
+    single_ids = {id(j) for j in singles}
+    extra = [j for j in hits if id(j) not in single_ids]
+
+    # Phones show the newest alert on top, so send worst first and best last.
+    if extra:
+        phone_push(f"{len(extra)} more match(es), best first",
+                   "\n".join(f"{j.get('_score', 0)} · {j['title']}" for j in extra[:6]))
+        time.sleep(1.2)
+    for j in reversed(singles):
+        lang = j.get("_lang")
+        phone_push(f"{'🔥' if lang else '⭐'} {j['title']}",
+                   f"score {j.get('_score', 0)} · {j.get('company') or j['source']} · {j['source']}",
+                   click=j.get("url", ""), urgent=bool(lang))
+        time.sleep(1.2)
+
+    try:
+        notification.notify(
+            title=f"{len(hits)} new job match(es), best: {hits[0].get('_score', 0)}",
+            message="; ".join(j["title"] for j in hits[:3]),
+            timeout=10)
+    except Exception as e:
+        print(f"[warn] notification failed: {e}")
+
+
+def run_once():
+    con = setup_db()
+    first_run = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    new_hits = []
+    for name, fetch in SOURCES:
+        try:
+            jobs = fetch()
+        except Exception as e:
+            print(f"[warn] {name} failed: {e}")
+            continue
+        for job in jobs:
+            if con.execute("SELECT 1 FROM jobs WHERE id=?", (job["id"],)).fetchone():
+                continue
+            lines = to_lines(job["text"])
+            full = " ".join(lines)
+            snip = full[:3000]
+            req = extract_req(lines)
+            salary = job.get("salary") or find_salary(full)
+            country = job.get("country") or find_country(full)
+            con.execute(
+                "INSERT INTO jobs (id,title,company,url,source,posted,snip,req,salary,country,found_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+                (job["id"], job["title"], job["company"], job["url"], job["source"],
+                 job["posted"], snip, json.dumps(req), salary, country))
+            blob = (job["title"] + " " + snip).lower()
+            if any(k in blob for k in NOTIFY_KW):
+                job["_lang"] = any(k in blob for k in LANG_NOTIFY_KW)
+                job["_score"] = job_score(job, blob)
+                new_hits.append(job)
+    con.execute(f"DELETE FROM jobs WHERE found_at < datetime('now','-{KEEP_DAYS} day')")
+    con.commit()
+    write_dashboard(con)
+    con.close()
+
+    print(f"{time.strftime('%H:%M')} checked, {len(new_hits)} new notify-worthy")
+    if new_hits and not first_run:
+        notify_all(new_hits)
+
+
+if __name__ == "__main__":
+    while True:
+        run_once()
+        time.sleep(CHECK_EVERY_MIN * 60)
