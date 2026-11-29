@@ -3,9 +3,13 @@ on:
   schedule:
     - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "normal or digest"
+        default: "normal"
 
 concurrency:
-  group: job-radar
+  group: job-radar-${{ inputs.mode || 'normal' }}
   cancel-in-progress: false
 
 jobs:
@@ -26,3 +30,5 @@ jobs:
       - run: python job_radar.py --once
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          MODE: ${{ inputs.mode }}
