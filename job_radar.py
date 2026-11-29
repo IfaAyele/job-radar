@@ -1,5 +1,6 @@
-import sqlite3, time, json, re, html
+import sqlite3, time, json, re, html, os, sys
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 import requests, feedparser
 from plyer import notification
 
@@ -159,7 +160,7 @@ def ms_to_iso(ms):
         return ""
 
 
-def get_with_retry(url, tries=2, timeout=45):
+def get_with_retry(url, tries=2, timeout=20):
     last = None
     for i in range(tries):
         try:
@@ -222,6 +223,17 @@ SOURCES = (
     + [(f"Lever/{s}", lambda s=s: fetch_lever(s)) for s in LEVER_SITES]
     + [(f"Greenhouse/{b}", lambda b=b: fetch_greenhouse(b)) for b in GREENHOUSE_BOARDS]
 )
+
+
+def fetch_all():
+    def one(item):
+        name, fetch = item
+        try:
+            return name, fetch(), None
+        except Exception as e:
+            return name, [], e
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as ex:
+        return list(ex.map(one, SOURCES))
 
 
 def setup_db():
@@ -469,7 +481,7 @@ def write_dashboard(con):
 
 
 # ---- Phone alerts via ntfy ----
-NTFY_TOPIC = "jobradar-MLf0bKIXMw1SGQ"
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC") or "PASTE-YOUR-TOPIC-HERE"
 LANG_NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia"]
 MAX_SINGLE_PUSHES = 5    # max separate phone alerts per check
 SINGLE_PUSH_MIN = 70     # lower = more pings, higher = fewer
@@ -532,24 +544,23 @@ def notify_all(hits):
                    click=j.get("url", ""), urgent=bool(lang))
         time.sleep(1.2)
 
-    try:
-        notification.notify(
-            title=f"{len(hits)} new job match(es), best: {hits[0].get('_score', 0)}",
-            message="; ".join(j["title"] for j in hits[:3]),
-            timeout=10)
-    except Exception as e:
-        print(f"[warn] notification failed: {e}")
+    if not os.environ.get("GITHUB_ACTIONS"):
+        try:
+            notification.notify(
+                title=f"{len(hits)} new job match(es), best: {hits[0].get('_score', 0)}",
+                message="; ".join(j["title"] for j in hits[:3]),
+                timeout=10)
+        except Exception as e:
+            print(f"[warn] notification failed: {e}")
 
 
 def run_once():
     con = setup_db()
     first_run = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
     new_hits = []
-    for name, fetch in SOURCES:
-        try:
-            jobs = fetch()
-        except Exception as e:
-            print(f"[warn] {name} failed: {e}")
+    for name, jobs, err in fetch_all():
+        if err:
+            print(f"[warn] {name} failed: {err}")
             continue
         for job in jobs:
             if con.execute("SELECT 1 FROM jobs WHERE id=?", (job["id"],)).fetchone():
@@ -581,6 +592,9 @@ def run_once():
 
 
 if __name__ == "__main__":
-    while True:
+    if "--once" in sys.argv:
         run_once()
-        time.sleep(CHECK_EVERY_MIN * 60)
+    else:
+        while True:
+            run_once()
+            time.sleep(CHECK_EVERY_MIN * 60)
