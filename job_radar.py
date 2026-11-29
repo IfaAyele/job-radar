@@ -4,9 +4,46 @@ from concurrent.futures import ThreadPoolExecutor
 import requests, feedparser
 from plyer import notification
 
-# These only drive the DESKTOP NOTIFICATION. The web page has its own keyword menu.
-NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia", "ai trainer", "ai training",
-             "annotator", "annotation", "transcription", "data labeling"]
+# ---- Settings: edit config.json in the repo, no code changes needed. ----
+DEFAULT_CONFIG = {
+    "language_keywords": ["amharic", "oromo", "afaan", "ethiopia"],
+    "role_keywords": ["ai trainer", "ai training", "annotator", "annotation",
+                      "transcription", "data labeling"],
+    "exclude_keywords": [],          # a job whose TITLE has one of these is ignored
+    "alert_max_age_hours": 72,       # only alert for jobs posted within this many hours (null = any)
+    "digest_max_age_hours": 168,     # Refresh digest looks this far back (168 = 7 days, null = any)
+    "include_unknown_date": True,    # jobs with no posted date: allowed or not
+    "min_score_for_own_alert": 70,   # lower = more separate pings
+    "max_own_alerts": 5,             # max separate pings per check
+    "digest_jobs": 5,                # jobs shown as separate pings in a digest
+    "heartbeat_hour": 8,             # daily alive ping after this hour, Ethiopia time (null = off)
+    "lever_boards": ["appen", "weloglobal"],
+    "greenhouse_boards": ["agency"],
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            user = json.load(f)
+        for k, v in user.items():
+            if k in cfg:
+                cfg[k] = v
+            elif not k.startswith("_"):
+                print(f"[warn] config.json: unknown setting '{k}' ignored")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[warn] config.json unreadable, using defaults: {e}")
+    for k in ("language_keywords", "role_keywords", "exclude_keywords"):
+        cfg[k] = [str(x).strip().lower() for x in (cfg[k] or []) if str(x).strip()]
+    return cfg
+
+
+CFG = load_config()
+NOTIFY_KW = CFG["language_keywords"] + CFG["role_keywords"]
 CHECK_EVERY_MIN = 10
 KEEP_DAYS = 14
 HEADERS = {"User-Agent": "personal-job-alert/0.4"}
@@ -149,8 +186,8 @@ def fetch_remotive():
 
 
 # ---- Company career boards. Add more slugs here any time. ----
-LEVER_SITES = ["appen", "weloglobal"]     # from jobs.lever.co/<slug>
-GREENHOUSE_BOARDS = ["agency"]            # from job-boards.greenhouse.io/<slug>
+LEVER_SITES = CFG["lever_boards"]            # from jobs.lever.co/<slug>
+GREENHOUSE_BOARDS = CFG["greenhouse_boards"]  # from job-boards.greenhouse.io/<slug>
 
 
 def ms_to_iso(ms):
@@ -305,7 +342,7 @@ label{color:var(--mut);display:flex;align-items:center;gap:4px;cursor:pointer}
   <input type="text" id="q" placeholder="Search title / company">
   <select id="sort"><option value="best">Best match</option><option value="new">Newest</option></select>
   <select id="src"></select>
-  <select id="age"><option value="any">Any age</option><option value="3">Last 3h</option><option value="24">Last 24h</option><option value="168">Last 7d</option></select>
+  <select id="age"><option value="any">Any age</option><option value="1">Last 1h</option><option value="2">Last 2h</option><option value="3">Last 3h</option><option value="6">Last 6h</option><option value="12">Last 12h</option><option value="24">Last 24h</option><option value="48">Last 2 days</option><option value="72">Last 3 days</option><option value="168">Last 7 days</option><option value="336">Last 14 days</option></select>
   <select id="view"><option value="all">All jobs</option><option value="saved">Saved only</option><option value="open">Hide applied</option></select>
   <select id="per"><option>10</option><option>15</option><option>25</option></select>
   <label><input type="checkbox" id="only"> only matches</label>
@@ -326,10 +363,7 @@ const JOBS = __DATA__;
 const $ = id => document.getElementById(id);
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
-const DEF_KW = {
-  lang: ["amharic", "oromo", "afaan", "ethiopia", "ethiopian"],
-  role: ["ai trainer", "ai training", "annotator", "annotation", "transcription", "rater", "data labeling", "language specialist", "evaluator"]
-};
+const DEF_KW = __KW__;
 let kw = load('kw', JSON.parse(JSON.stringify(DEF_KW)));
 let st = load('state', {});
 let ui = Object.assign({sort: 'best', src: 'all', age: 'any', view: 'all', per: '10', only: true, detailed: false}, load('ui', {}));
@@ -481,7 +515,8 @@ def write_dashboard(con):
              "salary": r[8] or "", "country": r[9] or ""} for r in rows]
     payload = json.dumps(data).replace("</", "<\\/")
     with open("jobs.html", "w", encoding="utf-8") as f:
-        f.write(PAGE.replace("__DATA__", payload))
+        kw = json.dumps({"lang": CFG["language_keywords"], "role": CFG["role_keywords"]})
+        f.write(PAGE.replace("__DATA__", payload).replace("__KW__", kw))
 
 
 # ---- Phone alerts via ntfy ----
@@ -489,11 +524,11 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC") or "PASTE-YOUR-TOPIC-HERE"
 # Second, separate GitHub token (Actions only, this repo only) for the Refresh button.
 # Lives in the repo secret REFRESH_TOKEN, never in the code.
 REFRESH_TOKEN = os.environ.get("REFRESH_TOKEN", "")
-LANG_NOTIFY_KW = ["amharic", "oromo", "afaan", "ethiopia"]
-MAX_SINGLE_PUSHES = 5    # max separate phone alerts per check
-SINGLE_PUSH_MIN = 70     # lower = more pings, higher = fewer
-DIGEST_MAX = 8           # jobs listed in one Refresh digest
-HEARTBEAT_HOUR = 8       # daily "I'm alive" ping, Ethiopia time (UTC+3)
+LANG_NOTIFY_KW = CFG["language_keywords"]
+MAX_SINGLE_PUSHES = CFG["max_own_alerts"]
+SINGLE_PUSH_MIN = CFG["min_score_for_own_alert"]
+DIGEST_MAX = CFG["digest_jobs"]
+HEARTBEAT_HOUR = CFG["heartbeat_hour"]    # Ethiopia time (UTC+3), None = off
 
 
 def age_hours(iso):
@@ -501,6 +536,19 @@ def age_hours(iso):
         return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 3600
     except Exception:
         return None
+
+
+def within(job, hours):
+    """True if the job was posted within `hours` (None = no limit)."""
+    if hours is None:
+        return True
+    h = age_hours(job.get("posted", ""))
+    if h is None:
+        return bool(CFG["include_unknown_date"])
+    try:
+        return h <= float(hours)
+    except (TypeError, ValueError):
+        return True
 
 
 def job_score(job, blob):
@@ -622,6 +670,8 @@ def send_digest(matches):
 
 def maybe_heartbeat(con, total_jobs, failed):
     """Once a day (after HEARTBEAT_HOUR, Ethiopia time) say the radar is alive."""
+    if HEARTBEAT_HOUR is None:
+        return
     now = datetime.now(timezone.utc) + timedelta(hours=3)
     if now.hour < HEARTBEAT_HOUR:
         return
@@ -665,11 +715,13 @@ def run_once(digest=False):
                     (job["id"], job["title"], job["company"], job["url"], job["source"],
                      job["posted"], snip, json.dumps(req), salary, country))
             blob = (job["title"] + " " + snip).lower()
-            if any(k in blob for k in NOTIFY_KW):
+            if any(k in blob for k in NOTIFY_KW) \
+                    and not any(x in job["title"].lower() for x in CFG["exclude_keywords"]):
                 job["_lang"] = any(k in blob for k in LANG_NOTIFY_KW)
                 job["_score"] = job_score(job, blob)
-                all_hits.append(job)
-                if not exists:
+                if within(job, CFG["digest_max_age_hours"]):
+                    all_hits.append(job)
+                if not exists and within(job, CFG["alert_max_age_hours"]):
                     new_hits.append(job)
     con.execute(f"DELETE FROM jobs WHERE found_at < datetime('now','-{KEEP_DAYS} day')")
     con.commit()
