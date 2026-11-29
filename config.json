@@ -1,0 +1,14 @@
+{
+  "language_keywords": ["amharic", "oromo", "afaan", "ethiopia"],
+  "role_keywords": ["ai trainer", "ai training", "annotator", "annotation", "transcription", "data labeling"],
+  "exclude_keywords": [],
+  "alert_max_age_hours": 72,
+  "digest_max_age_hours": 168,
+  "include_unknown_date": true,
+  "min_score_for_own_alert": 70,
+  "max_own_alerts": 5,
+  "digest_jobs": 5,
+  "heartbeat_hour": 8,
+  "lever_boards": ["appen", "weloglobal"],
+  "greenhouse_boards": ["agency"]
+}
