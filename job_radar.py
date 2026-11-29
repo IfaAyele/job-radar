@@ -285,6 +285,8 @@ label{color:var(--mut);display:flex;align-items:center;gap:4px;cursor:pointer}
 .row p{margin:3px 0 0;color:var(--mut);font-size:12px}
 .sc{background:#252a35;border-radius:6px;padding:2px 6px;font-size:12px;color:var(--acc);min-width:30px;text-align:center}
 .ic{color:#fbbf24;min-width:28px;text-align:right}
+.age{min-width:78px;text-align:right;color:var(--mut);font-size:13px;font-weight:600;white-space:nowrap;flex-shrink:0}
+.age.fresh{color:var(--hot)}
 .pager{display:flex;gap:8px;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid var(--line)}
 #detail h3{margin:0 0 6px}
 .meta{color:var(--mut);margin-bottom:8px}
@@ -381,9 +383,10 @@ const row = j => {
   const s = st[j.id] || {};
   return `<div class="row ${s.applied ? 'done' : ''} ${selected === j.id ? 'sel' : ''}" data-open="${esc(j.id)}">
     <span class="sc">${score(j)}</span>
-    <div class="mid"><b>${esc(j.title)}</b><small>${esc(j.company)} · ${esc(j.source)} · ${fmtAge(ageH(j))}</small>
+    <div class="mid"><b>${esc(j.title)}</b><small>${esc(j.company)} · ${esc(j.source)}</small>
     ${ui.detailed ? '<p>💰 ' + esc(j.salary || '—') + ' · 🌍 ' + esc(j.country || '—') + '</p>' : ''}</div>
-    <span class="ic">${s.saved ? '★' : ''}${s.applied ? '✓' : ''}</span></div>`;
+    <span class="ic">${s.saved ? '★' : ''}${s.applied ? '✓' : ''}</span>
+    <span class="age ${ageH(j) !== null && ageH(j) < 3 ? 'fresh' : ''}">${fmtAge(ageH(j))}</span></div>`;
 };
 
 function renderDetail() {
@@ -530,7 +533,18 @@ def refresh_actions():
     }]
 
 
-def phone_push(title, message, click="", urgent=False, limit=1000):
+def fmt_age(iso):
+    h = age_hours(iso)
+    if h is None:
+        return "date unknown"
+    if h < 1:
+        return f"{max(1, round(h * 60))}m ago"
+    if h < 48:
+        return f"{round(h)}h ago"
+    return f"{round(h / 24)}d ago"
+
+
+def phone_push(title, message, click="", urgent=False, limit=1000, refresh=False):
     if "PASTE-YOUR-TOPIC" in NTFY_TOPIC:
         print("[info] phone alerts are off: set NTFY_TOPIC in the phone alerts section")
         return
@@ -541,7 +555,7 @@ def phone_push(title, message, click="", urgent=False, limit=1000):
     }
     if click.startswith("http"):
         body["click"] = click
-    actions = refresh_actions()
+    actions = refresh_actions() if refresh else []
     if actions:
         body["actions"] = actions
     try:
@@ -561,13 +575,15 @@ def notify_all(hits):
     # Phones show the newest alert on top, so send worst first and best last.
     if extra:
         phone_push(f"{len(extra)} more match(es), best first",
-                   "\n".join(f"{j.get('_score', 0)} · {j['title']}\n{j.get('url', '')}" for j in extra[:6]),
+                   "\n".join(f"{fmt_age(j.get('posted', ''))} · {j.get('_score', 0)} · {j['title']}\n{j.get('url', '')}"
+                             for j in extra[:6]),
                    click=extra[0].get("url", ""))
         time.sleep(1.2)
     for j in reversed(singles):
         lang = j.get("_lang")
         phone_push(f"{'🔥' if lang else '⭐'} {j['title']}",
-                   f"score {j.get('_score', 0)} · {j.get('company') or j['source']} · {j['source']}",
+                   f"posted {fmt_age(j.get('posted', ''))} · score {j.get('_score', 0)} · "
+                   f"{j.get('company') or j['source']} · {j['source']}",
                    click=j.get("url", ""), urgent=bool(lang))
         time.sleep(1.2)
 
@@ -589,12 +605,19 @@ def send_digest(matches):
                    "No current posting matches your keywords. The radar is alive, the market is just quiet.")
         return
     top = matches[:DIGEST_MAX]
-    parts = [f"{j.get('_score', 0)} · {j['title']} · {j.get('company') or j['source']}\n{j.get('url', '')}"
-             for j in top]
-    if len(matches) > len(top):
-        parts.append(f"+{len(matches) - len(top)} more, see the dashboard")
+    # One notification per job (each tappable and clearable on its own).
+    # Worst first so the best ends up on top, then the header with the Refresh button.
+    for j in reversed(top):
+        lang = j.get("_lang")
+        phone_push(f"{'🔥' if lang else '⭐'} {j['title']}",
+                   f"posted {fmt_age(j.get('posted', ''))} · score {j.get('_score', 0)} · "
+                   f"{j.get('company') or j['source']} · {j['source']}",
+                   click=j.get("url", ""), urgent=bool(lang))
+        time.sleep(1.2)
+    more = len(matches) - len(top)
     phone_push(f"📋 {len(matches)} open match(es), best first",
-               "\n\n".join(parts), click=top[0].get("url", ""), limit=3500)
+               f"Showing the top {len(top)}." + (f" +{more} more on the dashboard." if more else ""),
+               refresh=True)
 
 
 def maybe_heartbeat(con, total_jobs, failed):
@@ -612,7 +635,7 @@ def maybe_heartbeat(con, total_jobs, failed):
     if failed:
         msg += f" Flaky sources: {', '.join(failed)}."
     msg += " Tap Refresh now for the list of open matches."
-    phone_push("💚 Radar alive", msg)
+    phone_push("💚 Radar alive", msg, refresh=True)
 
 
 def run_once(digest=False):
