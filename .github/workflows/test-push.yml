@@ -1,0 +1,15 @@
+name: test-push
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests feedparser plyer
+      - run: |
+          python -c "import job_radar; job_radar.notify_all([{'title':'Boring marketing job','company':'X','source':'Test','url':'https://example.com','_score':20,'_lang':False},{'title':'Amharic Transcription Specialist','company':'Appen','source':'Lever/appen','url':'https://example.com','_score':110,'_lang':True},{'title':'AI Trainer (English)','company':'Y','source':'Test','url':'https://example.com','_score':75,'_lang':False}])"
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
