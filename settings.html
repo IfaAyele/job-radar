@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f1115">
+<title>Radar Settings</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--card2:#222733;--text:#e8eaf0;--mut:#8b91a0;--acc:#6ee7b7;--hot:#fb7185;--line:#2b303b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;padding:16px 16px 120px}
+main{max-width:560px;margin:0 auto}
+h1{font-size:22px;margin:4px 0 14px}
+h2{font-size:16px;margin:0 0 2px;color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.hint{color:var(--mut);font-size:13px;margin:0 0 10px}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--card2);color:var(--acc);border-radius:999px;padding:6px 6px 6px 12px;font-size:14px}
+.chip button{border:0;background:#2f3645;color:var(--text);width:24px;height:24px;border-radius:50%;font-size:16px;line-height:1;padding:0}
+input[type=text],input[type=password],select{width:100%;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:12px;font:inherit}
+.add{display:flex;gap:8px}
+.add button{flex:0 0 auto}
+button{font:inherit;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--text);padding:12px 16px}
+button.primary{background:var(--acc);color:#06281c;border-color:var(--acc);font-weight:700}
+button.warn{color:var(--hot)}
+button:disabled{opacity:.5}
+input[type=range]{width:100%;accent-color:var(--acc);height:32px}
+.val{color:var(--acc);font-weight:700;min-width:40px;text-align:right}
+.switch{display:flex;align-items:center;gap:10px}
+.switch input{width:24px;height:24px;accent-color:var(--acc)}
+.bar{position:fixed;left:0;right:0;bottom:0;background:#0f1115ee;border-top:1px solid var(--line);padding:10px 16px calc(10px + env(safe-area-inset-bottom));display:flex;gap:10px;justify-content:center}
+.bar button{flex:1;max-width:270px;padding:14px}
+#toast{position:fixed;left:16px;right:16px;bottom:84px;margin:0 auto;max-width:520px;background:var(--card2);border:1px solid var(--acc);color:var(--text);border-radius:12px;padding:12px 14px;display:none;z-index:5}
+#toast.err{border-color:var(--hot)}
+.err{color:var(--hot);margin:8px 0 0;font-size:14px}
+.small{font-size:12px;color:var(--mut)}
+a{color:var(--acc)}
+[hidden]{display:none!important}
+</style></head><body>
+<main>
+<h1>📡 Radar Settings</h1>
+
+<div id="login" class="card" hidden>
+  <h2>Connect (one time)</h2>
+  <p class="hint">Paste a GitHub token that can edit this repo. It stays on this phone only, never in the code.</p>
+  <p class="hint">Repo</p>
+  <input type="text" id="repoIn" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <p class="hint" style="margin-top:10px">Token</p>
+  <input type="password" id="tokIn" autocomplete="off" placeholder="github_pat_...">
+  <p class="err" id="loginErr"></p>
+  <div style="margin-top:12px"><button class="primary" id="connect" style="width:100%">Connect</button></div>
+  <p class="small" style="margin-top:10px">Token needs: only this repo, <b>Contents: Read and write</b>, <b>Actions: Read and write</b>.</p>
+</div>
+
+<div id="app" hidden>
+  <div class="card"><h2>Language keywords</h2><p class="hint">Big score boost and a loud buzz.</p><div id="k_language_keywords"></div></div>
+  <div class="card"><h2>Role keywords</h2><p class="hint">AI-training style roles.</p><div id="k_role_keywords"></div></div>
+  <div class="card"><h2>Ignore if title has</h2><p class="hint">Example: senior, manager.</p><div id="k_exclude_keywords"></div></div>
+
+  <div class="card">
+    <h2>How fresh must it be?</h2>
+    <p class="hint">Alert only for jobs posted within:</p>
+    <select id="alert_max_age_hours"></select>
+    <p class="hint" style="margin-top:12px">Refresh list looks back:</p>
+    <select id="digest_max_age_hours"></select>
+    <label class="switch" style="margin-top:14px"><input type="checkbox" id="include_unknown_date"><span>Include jobs with no posted date</span></label>
+  </div>
+
+  <div class="card">
+    <h2>How many buzzes?</h2>
+    <p class="hint">Own ping needs a score of at least:</p>
+    <div class="row"><input type="range" id="min_score_for_own_alert" min="0" max="150" step="5"><span class="val" id="v_min_score_for_own_alert"></span></div>
+    <p class="hint" style="margin-top:10px">Max separate pings per check:</p>
+    <div class="row"><input type="range" id="max_own_alerts" min="1" max="10" step="1"><span class="val" id="v_max_own_alerts"></span></div>
+    <p class="hint" style="margin-top:10px">Jobs shown in a Refresh list:</p>
+    <div class="row"><input type="range" id="digest_jobs" min="1" max="10" step="1"><span class="val" id="v_digest_jobs"></span></div>
+  </div>
+
+  <div class="card">
+    <h2>Daily "I'm alive" ping</h2>
+    <p class="hint">Sent after this hour, Ethiopia time.</p>
+    <select id="heartbeat_hour"></select>
+  </div>
+
+  <div class="card"><h2>Company boards: Lever</h2><p class="hint">The name after jobs.lever.co/</p><div id="k_lever_boards"></div></div>
+  <div class="card"><h2>Company boards: Greenhouse</h2><p class="hint">The name after job-boards.greenhouse.io/</p><div id="k_greenhouse_boards"></div></div>
+
+  <div class="card row">
+    <button id="reset">Reset to defaults</button>
+    <button id="logout" class="warn">Forget token</button>
+  </div>
+</div>
+</main>
+
+<div class="bar" id="bar" hidden>
+  <button class="primary" id="save">💾 Save</button>
+  <button id="refresh">🔄 Refresh now</button>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
+  del: k => { try { localStorage.removeItem(k); } catch (e) {} }
+};
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const toB64 = s => btoa(unescape(encodeURIComponent(s)));
+const fromB64 = s => decodeURIComponent(escape(atob(s.replace(/\s/g, ''))));
+
+const DEFAULTS = {
+  language_keywords: ["amharic", "oromo", "afaan", "ethiopia"],
+  role_keywords: ["ai trainer", "ai training", "annotator", "annotation", "transcription", "data labeling"],
+  exclude_keywords: [],
+  alert_max_age_hours: 72,
+  digest_max_age_hours: 168,
+  include_unknown_date: true,
+  min_score_for_own_alert: 70,
+  max_own_alerts: 5,
+  digest_jobs: 5,
+  heartbeat_hour: 8,
+  lever_boards: ["appen", "weloglobal"],
+  greenhouse_boards: ["agency"]
+};
+const CHIP_KEYS = ["language_keywords", "role_keywords", "exclude_keywords", "lever_boards", "greenhouse_boards"];
+const AGE_OPTS = [[null, "Any age"], [1, "1 hour"], [2, "2 hours"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"],
+  [24, "24 hours"], [48, "2 days"], [72, "3 days"], [168, "7 days"], [336, "14 days"]];
+const HB_OPTS = [[null, "Off"]].concat([5, 6, 7, 8, 9, 10, 11, 12, 18, 20].map(h => [h, String(h).padStart(2, "0") + ":00"]));
+
+function detectRepo() {
+  const h = location.hostname, p = location.pathname.split("/").filter(Boolean);
+  return h.endsWith(".github.io") && p.length ? h.split(".")[0] + "/" + p[0] : null;
+}
+let repo = store.get("repo") || detectRepo() || "IfaAyele/job-radar";
+let token = store.get("token") || "";
+let cfg = null, sha = null, dirty = false;
+
+const api = (path, opts) => {
+  opts = opts || {};
+  return fetch("https://api.github.com/repos/" + repo + path, Object.assign({}, opts, {
+    headers: Object.assign({
+      Authorization: "Bearer " + token,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28"
+    }, opts.headers || {})
+  }));
+};
+
+let toastTimer;
+function toast(msg, isErr) {
+  const t = $("toast");
+  t.textContent = msg; t.className = isErr ? "err" : ""; t.style.display = "block";
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = "none"; }, 5000);
+}
+
+async function load() {
+  const r = await api("/contents/config.json?ref=main&t=" + Date.now());
+  if (r.status === 401) throw new Error("GitHub rejected the token (401). Make a new one and try again.");
+  if (r.status === 404) throw new Error("config.json not found in the repo root, or the token can't see this repo. Upload config.json first.");
+  if (!r.ok) throw new Error("GitHub said " + r.status);
+  const j = await r.json();
+  sha = j.sha;
+  cfg = Object.assign({}, DEFAULTS, JSON.parse(fromB64(j.content)));
+  dirty = false;
+}
+
+function chipsHtml(key) {
+  const items = cfg[key] || [];
+  return '<div class="chips">' + items.map(w =>
+    `<span class="chip">${esc(w)}<button data-rm="${key}" data-w="${esc(w)}" aria-label="remove">×</button></span>`).join("") + "</div>" +
+    `<div class="add"><input type="text" data-add="${key}" placeholder="add + Enter" autocomplete="off" autocapitalize="off" spellcheck="false"><button data-addbtn="${key}">Add</button></div>`;
+}
+
+function fillSelect(id, opts, value) {
+  const sel = $(id);
+  const list = opts.slice();
+  if (!list.some(o => o[0] === value)) list.push([value, String(value) + " (custom)"]);
+  sel.innerHTML = list.map(o => `<option value="${o[0] === null ? "null" : o[0]}">${esc(o[1])}</option>`).join("");
+  sel.value = value === null ? "null" : String(value);
+}
+
+function render() {
+  CHIP_KEYS.forEach(k => { $("k_" + k).innerHTML = chipsHtml(k); });
+  fillSelect("alert_max_age_hours", AGE_OPTS, cfg.alert_max_age_hours);
+  fillSelect("digest_max_age_hours", AGE_OPTS, cfg.digest_max_age_hours);
+  fillSelect("heartbeat_hour", HB_OPTS, cfg.heartbeat_hour);
+  $("include_unknown_date").checked = !!cfg.include_unknown_date;
+  ["min_score_for_own_alert", "max_own_alerts", "digest_jobs"].forEach(k => {
+    $(k).value = cfg[k]; $("v_" + k).textContent = cfg[k];
+  });
+}
+
+function addWord(key) {
+  const inp = document.querySelector(`input[data-add="${key}"]`);
+  const w = inp.value.trim().toLowerCase();
+  if (!w) return;
+  if (!cfg[key].includes(w)) { cfg[key].push(w); dirty = true; }
+  render();
+  document.querySelector(`input[data-add="${key}"]`).focus();
+}
+
+document.addEventListener("click", e => {
+  const rm = e.target.closest("button[data-rm]");
+  if (rm) { cfg[rm.dataset.rm] = cfg[rm.dataset.rm].filter(w => w !== rm.dataset.w); dirty = true; render(); return; }
+  const ab = e.target.closest("button[data-addbtn]");
+  if (ab) addWord(ab.dataset.addbtn);
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Enter" && e.target.dataset && e.target.dataset.add) { e.preventDefault(); addWord(e.target.dataset.add); }
+});
+["alert_max_age_hours", "digest_max_age_hours", "heartbeat_hour"].forEach(k => {
+  $(k).addEventListener("change", () => { cfg[k] = $(k).value === "null" ? null : Number($(k).value); dirty = true; });
+});
+$("include_unknown_date").addEventListener("change", () => { cfg.include_unknown_date = $("include_unknown_date").checked; dirty = true; });
+["min_score_for_own_alert", "max_own_alerts", "digest_jobs"].forEach(k => {
+  $(k).addEventListener("input", () => { cfg[k] = Number($(k).value); $("v_" + k).textContent = cfg[k]; dirty = true; });
+});
+
+async function save() {
+  const btn = $("save"); btn.disabled = true;
+  try {
+    const body = JSON.stringify({
+      message: "Update radar settings from phone",
+      content: toB64(JSON.stringify(cfg, null, 2) + "\n"),
+      sha: sha, branch: "main"
+    });
+    const r = await api("/contents/config.json", {method: "PUT", headers: {"Content-Type": "application/json"}, body: body});
+    if (r.status === 409 || r.status === 422) {
+      await load(); render();
+      toast("The file changed somewhere else, so I reloaded it. Redo your edit and save again.", true);
+      return false;
+    }
+    if (r.status === 403 || r.status === 404) { toast("Token can't write files. It needs Contents: Read and write on this repo.", true); return false; }
+    if (!r.ok) { toast("Save failed: GitHub said " + r.status, true); return false; }
+    const j = await r.json();
+    sha = j.content.sha; dirty = false;
+    toast("Saved. The bot uses it from the next run (within ~10 min).");
+    return true;
+  } catch (e) {
+    toast("Save failed: " + e.message, true);
+    return false;
+  } finally { btn.disabled = false; }
+}
+
+async function refresh() {
+  const btn = $("refresh"); btn.disabled = true;
+  try {
+    if (dirty && !(await save())) return;
+    const r = await api("/actions/workflows/job-radar.yml/dispatches", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ref: "main", inputs: {mode: "digest"}})
+    });
+    if (r.status === 204) toast("Refresh started. Your phone buzzes in about a minute.");
+    else if (r.status === 403 || r.status === 404) toast("Token can't start runs. It needs Actions: Read and write.", true);
+    else if (r.status === 422) toast("The workflow has no 'mode' input yet. Upload the new job-radar.yml first.", true);
+    else toast("Refresh failed: GitHub said " + r.status, true);
+  } catch (e) {
+    toast("Refresh failed: " + e.message, true);
+  } finally { btn.disabled = false; }
+}
+
+function showLogin(msg) {
+  $("login").hidden = false; $("app").hidden = true; $("bar").hidden = true;
+  $("repoIn").value = repo; $("loginErr").textContent = msg || "";
+}
+async function start() {
+  try {
+    await load(); render();
+    $("login").hidden = true; $("app").hidden = false; $("bar").hidden = false;
+  } catch (e) { showLogin(e.message); }
+}
+
+$("connect").onclick = () => {
+  repo = $("repoIn").value.trim() || repo;
+  token = $("tokIn").value.trim();
+  if (!token) { $("loginErr").textContent = "Paste the token first."; return; }
+  store.set("repo", repo); store.set("token", token);
+  $("tokIn").value = "";
+  start();
+};
+$("save").onclick = save;
+$("refresh").onclick = refresh;
+$("reset").onclick = () => {
+  if (!confirm("Reset all settings to defaults? (You still need to press Save.)")) return;
+  cfg = JSON.parse(JSON.stringify(DEFAULTS)); dirty = true; render();
+};
+$("logout").onclick = () => {
+  if (!confirm("Forget the token on this phone?")) return;
+  store.del("token"); token = ""; showLogin("");
+};
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+if (token) start(); else showLogin("");
+</script>
+</body></html>
