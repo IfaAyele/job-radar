@@ -11,5 +11,12 @@
   "heartbeat_hour": 8,
   "lever_boards": ["appen", "weloglobal"],
   "greenhouse_boards": ["agency"],
-  "workable_boards": ["acclaro"]
+  "workable_boards": ["acclaro"],
+  "watch_pages": [
+    {
+      "name": "GeoPoll",
+      "url": "https://www.geopoll.com/about-us/careers/",
+      "link_pattern": "/about-us/careers/[^/]+/?$"
+    }
+  ]
 }

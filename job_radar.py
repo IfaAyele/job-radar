@@ -1,6 +1,7 @@
 import sqlite3, time, json, re, html, os, sys
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
 import requests, feedparser
 from plyer import notification
 
@@ -20,6 +21,10 @@ DEFAULT_CONFIG = {
     "lever_boards": ["appen", "weloglobal"],
     "greenhouse_boards": ["agency"],
     "workable_boards": ["acclaro"],
+    # Plain careers pages with no job feed. The bot opens the page, follows every link whose
+    # path matches link_pattern (a regex) and treats each linked page as one job.
+    "watch_pages": [{"name": "GeoPoll", "url": "https://www.geopoll.com/about-us/careers/",
+                     "link_pattern": "/about-us/careers/[^/]+/?$"}],
 }
 
 
@@ -190,6 +195,8 @@ def fetch_remotive():
 LEVER_SITES = CFG["lever_boards"]            # from jobs.lever.co/<slug>
 GREENHOUSE_BOARDS = CFG["greenhouse_boards"]  # from job-boards.greenhouse.io/<slug>
 WORKABLE_BOARDS = CFG["workable_boards"]      # from apply.workable.com/<slug>
+WATCH_PAGES = [p for p in (CFG["watch_pages"] or []) if isinstance(p, dict) and p.get("url")]
+FULL_FETCH = False   # True in digest mode: re-read every watched job page, not only new ones
 
 
 def ms_to_iso(ms):
@@ -279,11 +286,65 @@ def fetch_workable(slug):
     return jobs
 
 
+def _known_ids():
+    try:
+        con = sqlite3.connect(DB)
+        try:
+            return {r[0] for r in con.execute("SELECT id FROM jobs")}
+        finally:
+            con.close()
+    except Exception:
+        return set()
+
+
+def _main_html(raw):
+    """Page body without scripts, menus and footers, so site-wide words don't cause false matches."""
+    raw = re.sub(r"(?is)<(script|style|nav|header|footer|aside|form)\b.*?</\1>", " ", raw)
+    m = re.search(r"(?is)<(main|article)\b[^>]*>(.*)</\1>", raw)
+    return m.group(2) if m else raw
+
+
+def fetch_watch(page):
+    root_url = page["url"]
+    name = page.get("name") or urlparse(root_url).netloc
+    pat = re.compile(page.get("link_pattern") or r"/careers?/[^/]+/?$", re.I)
+    root = get_with_retry(root_url)
+    root.raise_for_status()
+    links = []
+    for m in re.finditer(r"""href\s*=\s*["']([^"']+)["']""", root.text):
+        href = urljoin(root_url, html.unescape(m.group(1))).split("#")[0].split("?")[0]
+        if href.rstrip("/") == root_url.rstrip("/") or href in links:
+            continue
+        if urlparse(href).netloc == urlparse(root_url).netloc and pat.search(urlparse(href).path):
+            links.append(href)
+    if not links:
+        raise RuntimeError("no job links found on the page, the layout may have changed (check link_pattern)")
+    known = set() if FULL_FETCH else _known_ids()
+    jobs = []
+    for href in links[:25]:
+        jid = f"web:{name}:{href}"
+        if jid in known:
+            jobs.append({"id": jid, "title": "", "company": name, "text": "", "url": href,
+                         "source": f"Web/{name}", "posted": "", "salary": "", "country": ""})
+            continue
+        r = get_with_retry(href)
+        if not r.ok:
+            continue
+        h1 = re.search(r"(?is)<h1\b[^>]*>(.*?)</h1>", r.text)
+        tt = re.search(r"(?is)<title\b[^>]*>(.*?)</title>", r.text)
+        title = " ".join(html.unescape(TAG.sub(" ", (h1 or tt).group(1))).split()) if (h1 or tt) else href
+        title = re.sub(r"\s*[|\-–—]\s*" + re.escape(name) + r".*$", "", title, flags=re.I)
+        jobs.append({"id": jid, "title": title, "company": name, "text": _main_html(r.text),
+                     "url": href, "source": f"Web/{name}", "posted": "", "salary": "", "country": ""})
+    return jobs
+
+
 SOURCES = (
     [("RemoteOK", fetch_remoteok), ("WeWorkRemotely", fetch_wwr), ("Remotive", fetch_remotive)]
     + [(f"Lever/{s}", lambda s=s: fetch_lever(s)) for s in LEVER_SITES]
     + [(f"Greenhouse/{b}", lambda b=b: fetch_greenhouse(b)) for b in GREENHOUSE_BOARDS]
     + [(f"Workable/{w}", lambda w=w: fetch_workable(w)) for w in WORKABLE_BOARDS]
+    + [(f"Web/{p.get('name') or p['url']}", lambda p=p: fetch_watch(p)) for p in WATCH_PAGES]
 )
 
 
@@ -765,6 +826,7 @@ def run_once(digest=False):
 
 if __name__ == "__main__":
     digest = "--digest" in sys.argv or os.environ.get("MODE") == "digest"
+    FULL_FETCH = digest
     if "--once" in sys.argv or digest:
         run_once(digest=digest)
     else:
