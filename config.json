@@ -10,5 +10,6 @@
   "digest_jobs": 5,
   "heartbeat_hour": 8,
   "lever_boards": ["appen", "weloglobal"],
-  "greenhouse_boards": ["agency"]
+  "greenhouse_boards": ["agency"],
+  "workable_boards": ["acclaro"]
 }

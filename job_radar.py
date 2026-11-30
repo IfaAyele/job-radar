@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
     "heartbeat_hour": 8,             # daily alive ping after this hour, Ethiopia time (null = off)
     "lever_boards": ["appen", "weloglobal"],
     "greenhouse_boards": ["agency"],
+    "workable_boards": ["acclaro"],
 }
 
 
@@ -188,6 +189,7 @@ def fetch_remotive():
 # ---- Company career boards. Add more slugs here any time. ----
 LEVER_SITES = CFG["lever_boards"]            # from jobs.lever.co/<slug>
 GREENHOUSE_BOARDS = CFG["greenhouse_boards"]  # from job-boards.greenhouse.io/<slug>
+WORKABLE_BOARDS = CFG["workable_boards"]      # from apply.workable.com/<slug>
 
 
 def ms_to_iso(ms):
@@ -255,10 +257,33 @@ def fetch_greenhouse(board):
     } for j in r.json().get("jobs", [])]
 
 
+def fetch_workable(slug):
+    r = get_with_retry(f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true")
+    if r.status_code == 404:
+        raise RuntimeError("board not found, check the slug")
+    r.raise_for_status()
+    jobs = []
+    for j in r.json().get("jobs", []):
+        code = j.get("shortcode") or j.get("id") or ""
+        place = ", ".join(x for x in (j.get("city"), j.get("state"), j.get("country")) if x)
+        if j.get("telecommuting"):
+            place = (place + " (remote)").strip()
+        jobs.append({
+            "id": f"wk:{slug}:{code}", "title": j.get("title", ""),
+            "company": slug, "text": j.get("description") or "",
+            "url": j.get("url") or j.get("shortlink") or f"https://apply.workable.com/{slug}/j/{code}/",
+            "source": f"Workable/{slug}",
+            "posted": to_iso(j.get("published_on") or j.get("created_at")),
+            "salary": "", "country": place,
+        })
+    return jobs
+
+
 SOURCES = (
     [("RemoteOK", fetch_remoteok), ("WeWorkRemotely", fetch_wwr), ("Remotive", fetch_remotive)]
     + [(f"Lever/{s}", lambda s=s: fetch_lever(s)) for s in LEVER_SITES]
     + [(f"Greenhouse/{b}", lambda b=b: fetch_greenhouse(b)) for b in GREENHOUSE_BOARDS]
+    + [(f"Workable/{w}", lambda w=w: fetch_workable(w)) for w in WORKABLE_BOARDS]
 )
 
 

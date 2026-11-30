@@ -83,6 +83,7 @@ a{color:var(--acc)}
 
   <div class="card"><h2>Company boards: Lever</h2><p class="hint">The name after jobs.lever.co/</p><div id="k_lever_boards"></div></div>
   <div class="card"><h2>Company boards: Greenhouse</h2><p class="hint">The name after job-boards.greenhouse.io/</p><div id="k_greenhouse_boards"></div></div>
+  <div class="card"><h2>Company boards: Workable</h2><p class="hint">The name after apply.workable.com/</p><div id="k_workable_boards"></div></div>
 
   <div class="card row">
     <button id="reset">Reset to defaults</button>
@@ -120,9 +121,10 @@ const DEFAULTS = {
   digest_jobs: 5,
   heartbeat_hour: 8,
   lever_boards: ["appen", "weloglobal"],
-  greenhouse_boards: ["agency"]
+  greenhouse_boards: ["agency"],
+  workable_boards: ["acclaro"]
 };
-const CHIP_KEYS = ["language_keywords", "role_keywords", "exclude_keywords", "lever_boards", "greenhouse_boards"];
+const CHIP_KEYS = ["language_keywords", "role_keywords", "exclude_keywords", "lever_boards", "greenhouse_boards", "workable_boards"];
 const AGE_OPTS = [[null, "Any age"], [1, "1 hour"], [2, "2 hours"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"],
   [24, "24 hours"], [48, "2 days"], [72, "3 days"], [168, "7 days"], [336, "14 days"]];
 const HB_OPTS = [[null, "Off"]].concat([5, 6, 7, 8, 9, 10, 11, 12, 18, 20].map(h => [h, String(h).padStart(2, "0") + ":00"]));
